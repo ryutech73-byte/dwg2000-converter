@@ -14,24 +14,53 @@
 #define ID_BOTH 103
 #define ID_PICK 104
 #define ID_INFO 105
-#define VER L"1.2"
+#define ID_CLEAR 106
+#define ID_OPEN 107
+#define ID_LIST 108
+#define ST_OK 0
+#define ST_FAIL 1
+#define ST_SKIP 2
+#define CW_ 720
+#define CH_ 600
+#define BLUE RGB(0x1E, 0x5F, 0xA8)
+#define GRAY_BG RGB(0xF4, 0xF6, 0xF9)
+#define LINE_C RGB(0xDD, 0xE2, 0xEA)
+#define INK RGB(0x11, 0x18, 0x27)
+#define SUB RGB(0x64, 0x74, 0x8B)
+#define GREEN RGB(0x27, 0xA0, 0x5B)
+#define RED RGB(0xD0, 0x45, 0x45)
+#define AMBER RGB(0xC9, 0x86, 0x1B)
+#define VER L"1.3"
 #define WM_LOG (WM_APP + 1)
 #define WM_DONE (WM_APP + 2)
 #define LEN 1024
 
-static HWND hMain, hDwg, hDxf, hBoth, hPick, hDrop, hList;
-static HFONT hFont, hBig;
-static wchar_t engineDir[LEN];
+static HWND hMain, hDwg, hDxf, hBoth, hPick, hInfo, hClear, hOpen, hList;
+static HFONT hFont, hBig, hTitle, hSmall, hBold;
+static wchar_t engineDir[LEN], lastDir[LEN];
 static wchar_t **files;
 static int count, cap, busy, ok, fail, skip, wantDwg, wantDxf;
+static int mode = ID_BOTH, emptyPick;
 
-static void Log(const wchar_t *head, const wchar_t *path)
+typedef struct {
+    int st;
+    wchar_t path[LEN];
+    wchar_t note[96];
+    ULONGLONG size;
+} Item;
+
+/* 결과 한 줄을 화면 스레드로 보낸다 */
+static void Log(int st, const wchar_t *note, const wchar_t *path)
 {
-    wchar_t *s = (wchar_t *)malloc((LEN + 128) * sizeof(wchar_t));
-    if (!s) return;
-    _snwprintf(s, LEN + 127, L"%ls  %ls", head, path);
-    s[LEN + 127] = 0;
-    PostMessageW(hMain, WM_LOG, 0, (LPARAM)s);
+    Item *it = (Item *)calloc(1, sizeof(Item));
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!it) return;
+    it->st = st;
+    wcsncpy(it->note, note, 95);
+    wcsncpy(it->path, path, LEN - 1);
+    if (st == ST_OK && GetFileAttributesExW(path, GetFileExInfoStandard, &fa))
+        it->size = ((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    if (!PostMessageW(hMain, WM_LOG, 0, (LPARAM)it)) free(it);
 }
 
 static int IsDwg(const wchar_t *p)
@@ -158,7 +187,7 @@ static void Convert(const wchar_t *tool, const wchar_t *src, const wchar_t *dst)
 
     if (GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
         skip++;
-        Log(L"건너뜀 (이미 있음)", dst);
+        Log(ST_SKIP, L"이미 있음", dst);
         return;
     }
     _snwprintf(exe, LEN - 1, L"%ls%ls", engineDir, tool);
@@ -169,7 +198,7 @@ static void Convert(const wchar_t *tool, const wchar_t *src, const wchar_t *dst)
     si.cb = sizeof(si);
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         fail++;
-        Log(L"실패 (엔진 실행 불가)", dst);
+        Log(ST_FAIL, L"엔진 실행 불가", dst);
         return;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -178,12 +207,12 @@ static void Convert(const wchar_t *tool, const wchar_t *src, const wchar_t *dst)
     CloseHandle(pi.hProcess);
     if (code == 0 && GetFileAttributesExW(dst, GetFileExInfoStandard, &fa) && (fa.nFileSizeLow || fa.nFileSizeHigh)) {
         ok++;
-        Log(L"성공", dst);
+        Log(ST_OK, L"", dst);
         return;
     }
     DeleteFileW(dst); /* 이번 실행에서 생긴 불완전한 결과만 지움 */
     fail++;
-    Log(L"실패", dst);
+    Log(ST_FAIL, L"변환 안 됨", dst);
 }
 
 static unsigned __stdcall Work(void *arg)
@@ -192,7 +221,7 @@ static unsigned __stdcall Work(void *arg)
     wchar_t dst[LEN];
     if (!PrepareEngine()) {
         fail += count;
-        Log(L"실패", L"변환 엔진을 임시 폴더에 풀지 못했습니다 (백신 차단 여부를 확인해 주세요)");
+        Log(ST_FAIL, L"백신 차단 여부 확인", L"변환 엔진을 임시 폴더에 풀지 못했습니다");
         PostMessageW(hMain, WM_DONE, 0, 0);
         return 0;
     }
@@ -201,7 +230,7 @@ static unsigned __stdcall Work(void *arg)
         int stem;
         if (!IsDwg(src)) {
             fail++;
-            Log(L"실패 (DWG 파일 아님)", src);
+            Log(ST_FAIL, L"DWG 파일 아님", src);
             continue;
         }
         stem = (int)(wcsrchr(src, L'.') - src);
@@ -227,26 +256,39 @@ static void Clear(void)
     count = 0;
 }
 
+static void Repaint(void)
+{
+    InvalidateRect(hMain, NULL, FALSE);
+    InvalidateRect(hPick, NULL, FALSE);
+    InvalidateRect(hClear, NULL, FALSE);
+    InvalidateRect(hOpen, NULL, FALSE);
+}
+
 static void Start(void)
 {
     uintptr_t t;
     if (!count) {
-        SetWindowTextW(hDrop, L"\n\nDWG 파일을 찾지 못했습니다");
+        emptyPick = 1;
+        Repaint();
         return;
     }
+    emptyPick = 0;
     busy = 1;
     ok = fail = skip = 0;
-    wantDwg = SendMessageW(hDwg, BM_GETCHECK, 0, 0) == BST_CHECKED || SendMessageW(hBoth, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    wantDxf = SendMessageW(hDxf, BM_GETCHECK, 0, 0) == BST_CHECKED || SendMessageW(hBoth, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wantDwg = mode == ID_DWG || mode == ID_BOTH;
+    wantDxf = mode == ID_DXF || mode == ID_BOTH;
     SendMessageW(hList, LB_RESETCONTENT, 0, 0);
-    SetWindowTextW(hDrop, L"\n\n변환 중입니다...");
     EnableWindow(hPick, FALSE);
+    EnableWindow(hClear, FALSE);
+    Repaint();
     t = _beginthreadex(NULL, 0, Work, NULL, 0, NULL);
     if (t) {
         CloseHandle((HANDLE)t);
     } else {
         busy = 0;
         EnableWindow(hPick, TRUE);
+        EnableWindow(hClear, TRUE);
+        Repaint();
     }
 }
 
@@ -345,46 +387,273 @@ static HWND Make(const wchar_t *cls, const wchar_t *text, DWORD style, int x, in
     return c;
 }
 
+static void Fill(HDC dc, int l, int t, int r, int b, COLORREF c)
+{
+    RECT rc = {l, t, r, b};
+    HBRUSH br = CreateSolidBrush(c);
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+}
+
+static void Box(HDC dc, int l, int t, int r, int b, int round, COLORREF fill, COLORREF line, int style)
+{
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(style, 1, line);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+    RoundRect(dc, l, t, r, b, round, round);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+static void Text(HDC dc, const wchar_t *s, int l, int t, int r, int b, HFONT f, COLORREF c, UINT flags)
+{
+    RECT rc = {l, t, r, b};
+    HGDIOBJ of = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    DrawTextW(dc, s, -1, &rc, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+static void Lines(HDC dc, const POINT *p, int n, int width, COLORREF c)
+{
+    HPEN pen = CreatePen(PS_SOLID, width, c);
+    HGDIOBJ op = SelectObject(dc, pen);
+    Polyline(dc, p, n);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+static void Paint(HDC dc)
+{
+    wchar_t s[64];
+    int i, x, n[3];
+    static const wchar_t *label[3] = {L"성공", L"실패", L"건너뜀"};
+    static const COLORREF color[3] = {GREEN, RED, AMBER};
+    POINT doc[] = {{349, 176}, {349, 164}, {367, 164}, {375, 172}, {375, 202}, {349, 202}, {349, 193}};
+    POINT fold[] = {{366, 165}, {366, 173}, {374, 173}};
+    POINT arrow[] = {{340, 184}, {362, 184}};
+    POINT head[] = {{356, 178}, {362, 184}, {356, 190}};
+
+    Fill(dc, 0, 0, CW_, CH_, GRAY_BG);
+
+    /* 상단 헤더 */
+    Fill(dc, 0, 0, CW_, 56, BLUE);
+    Text(dc, L"류테크 DWG 2000 변환기", 22, 0, 330, 56, hTitle, RGB(255, 255, 255), DT_LEFT);
+    Box(dc, 314, 18, 358, 40, 20, RGB(0x46, 0x7D, 0xBA), RGB(0x46, 0x7D, 0xBA), PS_SOLID);
+    Text(dc, L"v" VER, 314, 18, 358, 40, hSmall, RGB(255, 255, 255), DT_CENTER);
+
+    /* 선택 버튼 바탕 */
+    Box(dc, 180, 74, 540, 114, 12, RGB(0xE2, 0xE7, 0xEE), LINE_C, PS_SOLID);
+
+    /* 드롭존 */
+    Box(dc, 24, 130, 696, 334, 16, RGB(255, 255, 255), RGB(0x86, 0xAC, 0xD8), PS_DASH);
+    Lines(dc, doc, 7, 3, BLUE);
+    Lines(dc, fold, 3, 2, BLUE);
+    Lines(dc, arrow, 2, 3, BLUE);
+    Lines(dc, head, 3, 3, BLUE);
+    Text(dc, busy ? L"변환 중입니다..." : emptyPick ? L"DWG 파일을 찾지 못했습니다" : L"DWG 파일 또는 폴더를 여기에 끌어다 놓으세요",
+         32, 214, 688, 244, hBig, INK, DT_CENTER);
+    Text(dc, L"원본 파일은 덮어쓰지 않고 _2000 파일로 안전하게 저장됩니다", 32, 246, 688, 268, hFont, SUB, DT_CENTER);
+
+    /* 결과 영역 */
+    Box(dc, 24, 346, 696, 532, 12, RGB(255, 255, 255), LINE_C, PS_SOLID);
+    Fill(dc, 25, 383, 695, 384, LINE_C);
+    n[0] = ok;
+    n[1] = fail;
+    n[2] = skip;
+    for (i = 0, x = 42; i < 3; i++, x += 100) {
+        COLORREF c = n[i] ? color[i] : RGB(0x94, 0xA3, 0xB8);
+        Box(dc, x, 360, x + 9, 369, 9, c, c, PS_SOLID);
+        _snwprintf(s, 63, L"%ls %d", label[i], n[i]);
+        s[63] = 0;
+        Text(dc, s, x + 16, 347, x + 96, 382, hFont, n[i] ? color[i] : SUB, DT_LEFT);
+    }
+
+    /* 하단 바 */
+    Fill(dc, 0, 546, CW_, 547, LINE_C);
+    Text(dc, L"오프라인 · GPLv3", 26, 547, 260, CH_, hFont, SUB, DT_LEFT);
+}
+
+static void DrawButton(const DRAWITEMSTRUCT *d)
+{
+    int id = (int)d->CtlID, seg = id == ID_DWG || id == ID_DXF || id == ID_BOTH;
+    int off = (d->itemState & ODS_DISABLED) != 0, down = (d->itemState & ODS_SELECTED) != 0;
+    int w = d->rcItem.right, h = d->rcItem.bottom;
+    COLORREF back = RGB(255, 255, 255), fill = RGB(255, 255, 255), line = BLUE, ink = BLUE;
+    wchar_t s[64];
+    GetWindowTextW(d->hwndItem, s, 64);
+    if (seg) {
+        back = fill = line = RGB(0xE2, 0xE7, 0xEE);
+        ink = RGB(0x33, 0x41, 0x55);
+        if (id == mode) {
+            fill = line = BLUE;
+            ink = RGB(255, 255, 255);
+        }
+    } else if (id == ID_INFO) {
+        back = fill = BLUE;
+        line = ink = RGB(255, 255, 255);
+        if (down) fill = RGB(0x17, 0x4C, 0x88);
+    } else {
+        if (id == ID_CLEAR) {
+            back = GRAY_BG;
+            line = RGB(0xC3, 0xCB, 0xD6);
+            ink = INK;
+        }
+        if (id == ID_OPEN) back = GRAY_BG;
+        if (down) fill = RGB(0xE4, 0xEE, 0xF9);
+        if (off) {
+            line = LINE_C;
+            ink = RGB(0x9A, 0xA5, 0xB4);
+        }
+    }
+    Fill(d->hDC, 0, 0, w, h, back);
+    Box(d->hDC, 0, 0, w, h, 9, fill, line, PS_SOLID);
+    Text(d->hDC, s, 0, 0, w, h, id == mode ? hBold : hFont, ink, DT_CENTER);
+    if (d->itemState & ODS_FOCUS && !(d->itemState & ODS_NOFOCUSRECT)) {
+        RECT rc = {3, 3, w - 3, h - 3};
+        DrawFocusRect(d->hDC, &rc);
+    }
+}
+
+static void DrawRow(const DRAWITEMSTRUCT *d)
+{
+    const Item *it = (const Item *)d->itemData;
+    int w = d->rcItem.right, t = d->rcItem.top, b = d->rcItem.bottom, m;
+    const wchar_t *name, *ext;
+    wchar_t info[160];
+    COLORREF c;
+    POINT icon[6], line[2];
+
+    Fill(d->hDC, 0, t, w, b, (d->itemState & ODS_SELECTED) ? RGB(0xEA, 0xF1, 0xFA) : RGB(255, 255, 255));
+    if (d->itemID == (UINT)-1 || !it) return;
+    m = (t + b) / 2;
+    icon[0].x = 16; icon[0].y = m - 9;
+    icon[1].x = 24; icon[1].y = m - 9;
+    icon[2].x = 29; icon[2].y = m - 4;
+    icon[3].x = 29; icon[3].y = m + 9;
+    icon[4].x = 16; icon[4].y = m + 9;
+    icon[5] = icon[0];
+    Lines(d->hDC, icon, 6, 1, SUB);
+    line[0].x = 0; line[0].y = b - 1;
+    line[1].x = w; line[1].y = b - 1;
+    Lines(d->hDC, line, 2, 1, RGB(0xEC, 0xEF, 0xF3));
+
+    name = wcsrchr(it->path, L'\\');
+    name = name ? name + 1 : it->path;
+    ext = wcsrchr(name, L'.');
+    if (it->st == ST_OK) {
+        if (it->size >= 1048576)
+            _snwprintf(info, 159, L"%.2f MB / %ls", (double)it->size / 1048576.0, ext ? ext + 1 : L"");
+        else
+            _snwprintf(info, 159, L"%.1f KB / %ls", (double)it->size / 1024.0, ext ? ext + 1 : L"");
+    } else {
+        _snwprintf(info, 159, L"%ls", it->note);
+    }
+    info[159] = 0;
+    Text(d->hDC, name, 40, t, w - 232, b, hFont, INK, DT_LEFT | DT_END_ELLIPSIS);
+    Text(d->hDC, info, w - 226, t, w - 82, b, hFont, SUB, DT_RIGHT | DT_END_ELLIPSIS);
+    c = it->st == ST_OK ? GREEN : it->st == ST_FAIL ? RED : AMBER;
+    Box(d->hDC, w - 70, m - 11, w - 12, m + 11, 8, c, c, PS_SOLID);
+    Text(d->hDC, it->st == ST_OK ? L"완료" : it->st == ST_FAIL ? L"실패" : L"건너뜀",
+         w - 70, m - 11, w - 12, m + 11, hSmall, RGB(255, 255, 255), DT_CENTER);
+}
+
+static void OpenFolder(void)
+{
+    if (lastDir[0]) ShellExecuteW(hMain, L"open", lastDir, NULL, NULL, SW_SHOWNORMAL);
+}
+
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_CREATE:
         hMain = h;
-        hDwg = Make(L"BUTTON", L"DWG(2000)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 28, 14, 115, 24, ID_DWG);
-        hDxf = Make(L"BUTTON", L"DXF(2000)", BS_AUTORADIOBUTTON, 152, 14, 110, 24, ID_DXF);
-        hBoth = Make(L"BUTTON", L"둘 다", BS_AUTORADIOBUTTON, 272, 14, 72, 24, ID_BOTH);
-        hPick = Make(L"BUTTON", L"파일 선택...", BS_PUSHBUTTON | WS_GROUP | WS_TABSTOP, 362, 10, 110, 30, ID_PICK);
-        Make(L"BUTTON", L"정보", BS_PUSHBUTTON | WS_TABSTOP, 482, 10, 82, 30, ID_INFO);
-        hDrop = Make(L"STATIC", L"\n\n여기에 DWG 파일이나 폴더를 끌어다 놓으세요", SS_CENTER | WS_BORDER, 16, 50, 548, 130, 0);
-        SendMessageW(hDrop, WM_SETFONT, (WPARAM)hBig, TRUE);
-        hList = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT, 16, 192, 548, 212, 0);
-        SendMessageW(hList, LB_SETHORIZONTALEXTENT, 1600, 0);
-        SendMessageW(hBoth, BM_SETCHECK, BST_CHECKED, 0);
+        hDwg = Make(L"BUTTON", L"DWG (2000)", BS_OWNERDRAW | WS_GROUP | WS_TABSTOP, 184, 78, 126, 32, ID_DWG);
+        hDxf = Make(L"BUTTON", L"DXF (2000)", BS_OWNERDRAW | WS_TABSTOP, 310, 78, 126, 32, ID_DXF);
+        hBoth = Make(L"BUTTON", L"둘 다", BS_OWNERDRAW | WS_TABSTOP, 436, 78, 100, 32, ID_BOTH);
+        hPick = Make(L"BUTTON", L"파일 선택...", BS_OWNERDRAW | WS_TABSTOP, 292, 282, 136, 36, ID_PICK);
+        hInfo = Make(L"BUTTON", L"정보", BS_OWNERDRAW | WS_TABSTOP, 626, 13, 72, 30, ID_INFO);
+        hList = Make(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED, 26, 384, 668, 144, ID_LIST);
+        SendMessageW(hList, LB_SETITEMHEIGHT, 0, 36);
+        hClear = Make(L"BUTTON", L"목록 지우기", BS_OWNERDRAW | WS_TABSTOP, 478, 557, 108, 32, ID_CLEAR);
+        hOpen = Make(L"BUTTON", L"폴더 열기", BS_OWNERDRAW | WS_TABSTOP, 596, 557, 100, 32, ID_OPEN);
+        EnableWindow(hOpen, FALSE);
         DragAcceptFiles(h, TRUE);
         return 0;
-    case WM_COMMAND:
-        if (LOWORD(w) == ID_PICK) OnPick();
-        if (LOWORD(w) == ID_INFO) ShowInfo();
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bm = CreateCompatibleBitmap(dc, CW_, CH_);
+        HGDIOBJ old = SelectObject(mem, bm);
+        Paint(mem);
+        BitBlt(dc, 0, 0, CW_, CH_, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bm);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
         return 0;
+    }
+    case WM_DRAWITEM:
+        if (((const DRAWITEMSTRUCT *)l)->CtlType == ODT_LISTBOX) DrawRow((const DRAWITEMSTRUCT *)l);
+        else DrawButton((const DRAWITEMSTRUCT *)l);
+        return TRUE;
+    case WM_DELETEITEM:
+        free((void *)((const DELETEITEMSTRUCT *)l)->itemData);
+        return TRUE;
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == ID_DWG || id == ID_DXF || id == ID_BOTH) {
+            if (!busy) mode = id;
+            InvalidateRect(hDwg, NULL, FALSE);
+            InvalidateRect(hDxf, NULL, FALSE);
+            InvalidateRect(hBoth, NULL, FALSE);
+        }
+        if (id == ID_PICK) OnPick();
+        if (id == ID_INFO) ShowInfo();
+        if (id == ID_OPEN) OpenFolder();
+        if (id == ID_CLEAR && !busy) {
+            SendMessageW(hList, LB_RESETCONTENT, 0, 0);
+            ok = fail = skip = 0;
+            emptyPick = 0;
+            Repaint();
+        }
+        return 0;
+    }
     case WM_DROPFILES:
         OnDrop((HDROP)w);
         return 0;
     case WM_LOG: {
-        wchar_t *s = (wchar_t *)l;
-        LRESULT i = SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)s);
+        Item *it = (Item *)l;
+        LRESULT i = SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)it);
+        if (i < 0) {
+            free(it);
+            return 0;
+        }
         SendMessageW(hList, LB_SETTOPINDEX, (WPARAM)i, 0);
-        free(s);
+        if (it->st != ST_FAIL) {
+            const wchar_t *p = wcsrchr(it->path, L'\\');
+            if (p) {
+                int n = (int)(p - it->path) + 1;
+                wcsncpy(lastDir, it->path, n);
+                lastDir[n] = 0;
+                EnableWindow(hOpen, TRUE);
+            }
+        }
+        Repaint();
         return 0;
     }
-    case WM_DONE: {
-        wchar_t s[256];
+    case WM_DONE:
         busy = 0;
         EnableWindow(hPick, TRUE);
-        _snwprintf(s, 255, L"\n성공 %d건 / 실패 %d건 / 건너뜀 %d건\n\n다음 파일을 끌어다 놓으세요", ok, fail, skip);
-        s[255] = 0;
-        SetWindowTextW(hDrop, s);
+        EnableWindow(hClear, TRUE);
+        Repaint();
         return 0;
-    }
     case WM_CLOSE:
         if (busy) {
             MessageBoxW(h, L"변환 중입니다. 끝난 뒤에 닫아 주세요.", L"DWG 2000 변환기", MB_ICONINFORMATION);
@@ -403,20 +672,24 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmdline, int show)
 {
     WNDCLASSW wc;
     MSG msg;
-    RECT r = {0, 0, 580, 420};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT r = {0, 0, CW_, CH_};
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     HWND h;
 
     hFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"맑은 고딕");
+    hTitle = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"맑은 고딕");
+    hSmall = CreateFontW(-12, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"맑은 고딕");
+    hBold = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"맑은 고딕");
     hBig = CreateFontW(-19, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"맑은 고딕");
     ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc = Proc;
     wc.hInstance = hi;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"DwgConv2000";
     RegisterClassW(&wc);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpfnWndProc = InfoProc;
     wc.lpszClassName = L"DwgInfo";
     RegisterClassW(&wc);
