@@ -1,0 +1,37 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW i686
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-i686 libz-mingw-w64-dev unzip
+      - name: Fetch engine
+        run: |
+          curl -fsSL -o dwg.zip https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15-win32.zip
+          curl -fsSL -o git.zip https://github.com/git-for-windows/git/releases/download/v2.46.2.windows.1/MinGit-2.46.2-32-bit.zip
+          mkdir engine
+          unzip -j dwg.zip dwgrewrite.exe dwg2dxf.exe libredwg-0.dll libgcc_s_dw2-1.dll libiconv-2.dll libpcre2-8-0.dll libpcre2-16-0.dll -d engine
+          unzip -j git.zip mingw32/bin/libwinpthread-1.dll -d engine
+      - name: Pack and build
+        run: |
+          python3 pack.py
+          i686-w64-mingw32-windres app.rc -O coff -o app.res
+          i686-w64-mingw32-gcc -O2 -Wall -D_WIN32_WINNT=0x0601 -municode -mwindows -static -s -o DWGConverter.exe main.c app.res -lz -lshell32 -lcomdlg32 -lgdi32
+      - name: Notes
+        run: |
+          echo "Size (bytes): $(stat -c %s DWGConverter.exe)" >> notes.txt
+          echo "Converter imports:" >> notes.txt
+          i686-w64-mingw32-objdump -p DWGConverter.exe | grep "DLL Name" >> notes.txt
+          echo "Not tested on real hardware. Antivirus may flag a program that unpacks files to TEMP." >> notes.txt
+          cat notes.txt
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v1.2-${{ github.run_number }} DWGConverter.exe -t "DWGConverter 1.2-${{ github.run_number }}" -F notes.txt
